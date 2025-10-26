@@ -20,7 +20,6 @@
 import * as dns from 'dns';
 import { createConnection, TcpNetConnectOpts } from 'net';
 import * as tls from 'tls';
-import * as util from 'util';
 import isValidUTF8 from 'utf-8-validate';
 import { EventEmitter } from 'events';
 import * as Iconv from 'iconv-lite';
@@ -28,6 +27,7 @@ import * as detectCharset from 'chardet';
 import { Message, parseMessage } from './parse_message';
 import splitLongLines from './splitLines';
 import TypedEmitter from "typed-emitter";
+import pino, { Level, Logger } from "pino";
 import { ClientEvents, CtcpEventIndex, JoinEventIndex, MessageEventIndex, PartEventIndex } from './events';
 import { DefaultIrcSupported, IrcClientState, IrcInMemoryState, WhoisResponse } from './state';
 
@@ -146,6 +146,7 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
     private opt: IrcClientOptInternal;
     private prevClashNick = '';
     private requestedDisconnect = false;
+    private logger: Logger;
 
     /**
      * Is the socket in use by this instance created by us, or passed in.
@@ -271,6 +272,27 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
         };
         this.state.nickMod = opt.nickMod ?? 0;
 
+        // Initialize logger
+        let level: Level = "error";
+        if (this.opt.showErrors) {
+            level = "warn";
+        }
+        if (this.opt.debug) {
+            level = "debug";
+        }
+
+        this.logger = pino({
+            level,
+            transport: {
+                target: "pino-pretty",
+                options: {
+                    colorize: true,
+                    translateTime: "yyyy-mm-dd HH:MM:ss",
+                    ignore: "pid,hostname",
+                    singleLine: true,
+                },
+            },
+        });
 
         super.on('raw', this.onRaw.bind(this));
 
@@ -511,8 +533,12 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
         }
         this.emit('notice', from, to, noticeText, message);
 
-        if (this.opt.debug && to === this.nick) {
-            util.log('GOT NOTICE from ' + (from ? '"' + from + '"' : 'the server') + ': "' + noticeText + '"');
+        if (to === this.nick) {
+            this.logger.debug(
+                'GOT NOTICE from %s: "%s"',
+                from ? '"' + from + '"' : "the server",
+                noticeText
+            );
         }
     }
 
@@ -520,7 +546,7 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
         this._casemap(message, 0);
         const args = [...message.args];
         const chanName = args.shift();
-        if (this.opt.debug) {util.log(`MODE: ${chanName} sets mode: ${args}`);}
+        this.logger.debug("MODE: %s sets mode: %s", chanName, args);
         const channel = chanName && this.chanData(chanName);
         const from = message.nick;
         if (!channel) {
@@ -622,9 +648,11 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
             this.state.flush?.();
         }
 
-        if (this.opt.debug) {
-            util.log('NICK: ' + message.nick + ' changes nick to ' + message.args[0]);
-        }
+        this.logger.debug(
+            "NICK: %s changes nick to %s",
+            message.nick,
+            message.args[0]
+        );
 
         const channelsForNick: string[] = [];
 
@@ -896,7 +924,9 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
             }
         }
         if (to.toUpperCase() === this.nick.toUpperCase()) {this.emit('pm', from, msgText, message);}
-        if (this.opt.debug && to === this.nick) {util.log('GOT MESSAGE from ' + from + ': ' + msgText);}
+        if (to === this.nick) {
+            this.logger.debug("GOT MESSAGE from %s: %s", from, msgText);
+        }
     }
 
     private onInvite(message: Message) {
@@ -912,7 +942,11 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
         if (!message.nick) {
             return; // This requires a nick
         }
-        if (this.opt.debug) {util.log('QUIT: ' + message.prefix + ' ' + message.args.join(' '));}
+        this.logger.debug(
+            "QUIT: %s %s",
+            message.prefix,
+            message.args.join(" ")
+        );
         if (this.nick === message.nick) {
             // TODO handle?
             return;
@@ -957,7 +991,7 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
     }
 
     private onBadNickname(message: Message) {
-        if (this.opt.showErrors) {util.log('\x1B[01;31mERROR: ' + util.inspect(message) + '\x1B[0m');}
+        this.logger.error({ message }, "Bad nickname error");
 
         // The Scunthorpe Problem
         // ----------------------
@@ -1128,12 +1162,10 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
             default:
                 if (message.commandType === 'error') {
                     this.emit('error', message);
-                    if (this.opt.showErrors) {util.log('\u001b[01;31mERROR: ' + util.inspect(message) + '\u001b[0m');}
+                    this.logger.error({ message }, "IRC Error");
                 }
                 else {
-                    if (this.opt.debug) {
-                        util.log('\u001b[01;31mUnhandled message: ' + util.inspect(message) + '\u001b[0m');
-                    }
+                    this.logger.debug({ message }, "Unhandled message");
                     break;
                 }
         }
@@ -1198,7 +1230,7 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
             // Legacy PASS command, use when not using sasl.
             this._send('PASS', this.opt.password);
         }
-        if (this.opt.debug) {util.log('Sending irc NICK/USER');}
+        this.logger.debug("Sending irc NICK/USER");
         // New connection, clear chan list.
         this.state.chans.clear();
         // Request capabilities.
@@ -1400,32 +1432,24 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
 
         this.conn.on('data', this.onData.bind(this));
         this.conn.addListener('end', () => {
-            if (this.opt.debug) {
-                util.log('Connection got "end" event');
-            }
+            this.logger.debug('Connection got "end" event');
             // Ensure we reset the state.
             this.state.registered = false;
         });
         this.conn.addListener('close', () => {
-            if (this.opt.debug) {
-                util.log('Connection got "close" event');
-            }
+            this.logger.debug('Connection got "close" event');
             // Ensure we reset the state.
             this.state.registered = false;
             this.reconnect(reconnectRetryCount);
         });
         this.conn.addListener('timeout', () => {
-            if (this.opt.debug) {
-                util.log('Connection got "timeout" event');
-            }
+            this.logger.debug('Connection got "timeout" event');
             // Ensure we reset the state.
             this.state.registered = false;
             this.reconnect(reconnectRetryCount);
         });
         this.conn.addListener('error', (exception) => {
-            if (this.opt.debug) {
-                util.log('Network error: ' + exception);
-            }
+            this.logger.debug("Network error: %s", exception);
             this.emit('netError', exception);
         });
     }
@@ -1445,18 +1469,20 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
             return;
         }
         if (this.requestedDisconnect) {return;}
-        if (this.opt.debug) {util.log('Disconnected: reconnecting');}
+        this.logger.debug("Disconnected: reconnecting");
         if (this.opt.retryCount !== null && retryCount >= this.opt.retryCount) {
-            if (this.opt.debug) {
-                util.log('Maximum retry count (' + this.opt.retryCount + ') reached. Aborting');
-            }
+            this.logger.debug(
+                "Maximum retry count (%d) reached. Aborting",
+                this.opt.retryCount
+            );
             this.emit('abort', this.opt.retryCount);
             return;
         }
 
-        if (this.opt.debug) {
-            util.log('Waiting ' + this.opt.retryDelay + 'ms before retrying');
-        }
+        this.logger.debug(
+            "Waiting %dms before retrying",
+            this.opt.retryDelay
+        );
         setTimeout(() => {
             this.connect(retryCount + 1);
         }, this.opt.retryDelay);
@@ -1467,7 +1493,7 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
      * unmaps the client instance from the socket. The state will also need to be cleared up seperately.
      */
     public destroy() {
-        util.log('Destroying connection');
+        this.logger.info("Destroying connection");
         this.unbindListeners();
         if (this.isOurSocket) {
             this.disconnect();
@@ -1531,7 +1557,7 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
             args[args.length - 1] = ':' + args[args.length - 1];
         }
 
-        if (this.opt.debug) {util.log('SEND: ' + args.join(' '));}
+        this.logger.debug("SEND: %s", args.join(" "));
 
         if (this.requestedDisconnect) {
             return;
@@ -1759,10 +1785,10 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
                 return Iconv.encode(Iconv.decode(buffer, charset), this.opt.encoding).toString();
             }
             catch (err) {
-                if (this.opt.debug) {
-                    util.log('\u001b[01;31mERROR: ' + err + '\u001b[0m');
-                    util.inspect({ str });
-                }
+                this.logger.error(
+                    { err, str },
+                    "Encoding conversion error"
+                );
             }
         }
         else if (this.opt.encodingFallback) {
@@ -1772,10 +1798,10 @@ export class Client extends (EventEmitter as unknown as new () => TypedEmitter<C
                 }
             }
             catch (err) {
-                if (this.opt.debug) {
-                    util.log('\u001b[01;31mERROR: ' + err + '\u001b[0m');
-                    util.inspect({ str, encodingFallback: this.opt.encodingFallback });
-                }
+                this.logger.error(
+                    { err, str, encodingFallback: this.opt.encodingFallback },
+                    "Encoding fallback error"
+                );
             }
         }
 

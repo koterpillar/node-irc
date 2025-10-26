@@ -75,7 +75,7 @@ Client
     messages are UTF-8 OR fallback encoding.
 
     Setting `debug` to true will emit timestamped messages to the console
-    using `util.log` when certain events are fired.
+    when certain events are fired.
 
     `autoRejoin` has the client rejoin channels after being kicked.
 
